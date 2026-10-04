@@ -14,6 +14,8 @@ import lasio
 
 import plotly.graph_objects as go
 
+from app.ml_agent import MLAgent
+
 from plotly.subplots import make_subplots
 
 from sklearn.ensemble import (
@@ -1202,6 +1204,741 @@ def load_uploaded_file(uploaded_file):
         "Unsupported file format. Please upload a CSV or LAS file."
     )
 
+# =========================================================
+# GEOSCIENCE AGENT ENGINE
+# =========================================================
+
+def run_geoscience_analysis(df):
+    """
+    Deterministic Geoscience Agent.
+    Uses available well-log and petrophysical data only.
+    Does not invent geological or numerical values.
+    """
+
+    import numpy as np
+    import pandas as pd
+
+    result = {
+        "status": "success",
+        "data_summary": {},
+        "log_availability": {},
+        "quality_flags": [],
+        "lithology": [],
+        "reservoir_intervals": [],
+        "petrophysics": [],
+        "findings": [],
+        "recommendations": [],
+    }
+
+    if df is None or df.empty:
+        result["status"] = "no_data"
+        result["quality_flags"].append(
+            "No well-log dataset is currently loaded."
+        )
+        return result
+
+    # -----------------------------------------------------
+    # Normalize column names
+    # -----------------------------------------------------
+
+    data = df.copy()
+    data.columns = [
+        str(col).strip().upper()
+        for col in data.columns
+    ]
+
+    # -----------------------------------------------------
+    # Basic dataset summary
+    # -----------------------------------------------------
+
+    result["data_summary"] = {
+        "rows": int(len(data)),
+        "columns": int(len(data.columns)),
+        "missing_values": int(data.isna().sum().sum()),
+        "duplicate_rows": int(data.duplicated().sum()),
+    }
+
+    # -----------------------------------------------------
+    # Depth information
+    # -----------------------------------------------------
+
+    depth_col = None
+
+    for candidate in ["DEPTH", "DEPT", "MD", "TVD"]:
+        if candidate in data.columns:
+            depth_col = candidate
+            break
+
+    if depth_col:
+        depth = pd.to_numeric(
+            data[depth_col],
+            errors="coerce"
+        )
+
+        valid_depth = depth.dropna()
+
+        if not valid_depth.empty:
+            result["data_summary"]["depth_column"] = depth_col
+            result["data_summary"]["depth_min"] = float(
+                valid_depth.min()
+            )
+            result["data_summary"]["depth_max"] = float(
+                valid_depth.max()
+            )
+
+    else:
+        result["quality_flags"].append(
+            "No DEPTH/DEPT column was identified."
+        )
+
+    # -----------------------------------------------------
+    # Log availability
+    # -----------------------------------------------------
+
+    expected_logs = [
+        "GR",
+        "RHOB",
+        "NPHI",
+        "PEF",
+        "PEFZ",
+        "RT",
+        "RES",
+        "ILD",
+        "LLD",
+        "LLS",
+        "DT",
+        "DTC",
+        "PHI",
+        "VSH",
+        "SW",
+    ]
+
+    for log in expected_logs:
+        if log in data.columns:
+            numeric = pd.to_numeric(
+                data[log],
+                errors="coerce"
+            )
+
+            result["log_availability"][log] = {
+                "available": True,
+                "valid_samples": int(numeric.notna().sum()),
+                "missing_percent": round(
+                    float(numeric.isna().mean() * 100),
+                    2
+                ),
+            }
+
+    # -----------------------------------------------------
+    # Quality assessment
+    # -----------------------------------------------------
+
+    if result["data_summary"]["missing_values"] > 0:
+        result["quality_flags"].append(
+            f"Dataset contains "
+            f"{result['data_summary']['missing_values']:,} "
+            f"missing values."
+        )
+
+    if result["data_summary"]["duplicate_rows"] > 0:
+        result["quality_flags"].append(
+            f"Dataset contains "
+            f"{result['data_summary']['duplicate_rows']:,} "
+            f"duplicate rows."
+        )
+
+    # -----------------------------------------------------
+    # GR interpretation
+    # -----------------------------------------------------
+
+    gr_available = "GR" in data.columns
+
+    if gr_available:
+        gr = pd.to_numeric(
+            data["GR"],
+            errors="coerce"
+        )
+
+        valid_gr = gr.dropna()
+
+        if not valid_gr.empty:
+
+            gr_min = float(valid_gr.min())
+            gr_max = float(valid_gr.max())
+            gr_median = float(valid_gr.median())
+
+            result["data_summary"]["GR_min"] = gr_min
+            result["data_summary"]["GR_max"] = gr_max
+            result["data_summary"]["GR_median"] = gr_median
+
+            result["findings"].append(
+                f"Gamma Ray ranges from approximately "
+                f"{gr_min:.1f} to {gr_max:.1f}, with a "
+                f"median of {gr_median:.1f}."
+            )
+
+            # Percentile-based screening.
+            # This avoids assuming a universal GR cutoff.
+            low_gr = float(valid_gr.quantile(0.30))
+            high_gr = float(valid_gr.quantile(0.70))
+
+            clean_fraction = float(
+                (gr <= low_gr).mean()
+            )
+
+            shale_fraction = float(
+                (gr >= high_gr).mean()
+            )
+
+            result["lithology"].append({
+                "method": "relative GR screening",
+                "low_GR_threshold": round(low_gr, 2),
+                "high_GR_threshold": round(high_gr, 2),
+                "lower_GR_fraction": round(clean_fraction, 3),
+                "higher_GR_fraction": round(shale_fraction, 3),
+            })
+
+            result["findings"].append(
+                "Relative Gamma Ray screening indicates "
+                f"approximately {clean_fraction * 100:.1f}% "
+                "of samples fall in the lower-GR population and "
+                f"{shale_fraction * 100:.1f}% in the higher-GR "
+                "population."
+            )
+
+    else:
+        result["quality_flags"].append(
+            "Gamma Ray (GR) is not available; "
+            "lithology screening is limited."
+        )
+
+    # -----------------------------------------------------
+    # Porosity / petrophysical interpretation
+    # -----------------------------------------------------
+
+    for phi_col in ["PHI", "POROSITY", "DPHI", "NPHI"]:
+
+        if phi_col in data.columns:
+
+            phi = pd.to_numeric(
+                data[phi_col],
+                errors="coerce"
+            ).dropna()
+
+            if not phi.empty:
+
+                result["petrophysics"].append({
+                    "parameter": phi_col,
+                    "valid_samples": int(len(phi)),
+                    "minimum": round(float(phi.min()), 4),
+                    "maximum": round(float(phi.max()), 4),
+                    "mean": round(float(phi.mean()), 4),
+                    "median": round(float(phi.median()), 4),
+                })
+
+                result["findings"].append(
+                    f"{phi_col} is available for "
+                    "porosity-related interpretation; "
+                    f"the median value is {float(phi.median()):.4f}."
+                )
+
+                break
+
+    # -----------------------------------------------------
+    # VSH interpretation
+    # -----------------------------------------------------
+
+    if "VSH" in data.columns:
+
+        vsh = pd.to_numeric(
+            data["VSH"],
+            errors="coerce"
+        ).dropna()
+
+        if not vsh.empty:
+
+            result["petrophysics"].append({
+                "parameter": "VSH",
+                "valid_samples": int(len(vsh)),
+                "minimum": round(float(vsh.min()), 4),
+                "maximum": round(float(vsh.max()), 4),
+                "mean": round(float(vsh.mean()), 4),
+                "median": round(float(vsh.median()), 4),
+            })
+
+            result["findings"].append(
+                "A calculated or supplied VSH curve is available "
+                "and can be used for shale-volume screening."
+            )
+
+    # -----------------------------------------------------
+    # Density-neutron integration
+    # -----------------------------------------------------
+
+    if "RHOB" in data.columns and "NPHI" in data.columns:
+
+        rhob = pd.to_numeric(
+            data["RHOB"],
+            errors="coerce"
+        )
+
+        nphi = pd.to_numeric(
+            data["NPHI"],
+            errors="coerce"
+        )
+
+        valid = rhob.notna() & nphi.notna()
+
+        if valid.sum() > 0:
+
+            result["findings"].append(
+                "RHOB and NPHI are both available, allowing "
+                "density-neutron response to be evaluated "
+                "for lithology and porosity interpretation."
+            )
+
+    elif "RHOB" in data.columns:
+
+        result["findings"].append(
+            "RHOB is available for density-based "
+            "formation and porosity interpretation."
+        )
+
+    elif "NPHI" in data.columns:
+
+        result["findings"].append(
+            "NPHI is available for neutron-porosity "
+            "interpretation."
+        )
+
+    # -----------------------------------------------------
+    # PEF interpretation
+    # -----------------------------------------------------
+
+    pef_col = None
+
+    for candidate in ["PEFZ", "PEF"]:
+        if candidate in data.columns:
+            pef_col = candidate
+            break
+
+    if pef_col:
+
+        pef = pd.to_numeric(
+            data[pef_col],
+            errors="coerce"
+        ).dropna()
+
+        if not pef.empty:
+
+            result["findings"].append(
+                f"{pef_col} is available and can provide "
+                "additional lithology/mineralogical context."
+            )
+
+    # -----------------------------------------------------
+    # Resistivity / hydrocarbon indicator
+    # -----------------------------------------------------
+
+    resistivity_col = None
+
+    for candidate in [
+        "RT",
+        "RES",
+        "ILD",
+        "LLD",
+        "LLS",
+    ]:
+        if candidate in data.columns:
+            resistivity_col = candidate
+            break
+
+    if resistivity_col:
+
+        result["findings"].append(
+            f"{resistivity_col} is available for formation "
+            "resistivity and fluid-response assessment."
+        )
+
+        result["recommendations"].append(
+            "Integrate resistivity with porosity and shale-volume "
+            "results before making any fluid or hydrocarbon interpretation."
+        )
+
+    else:
+
+        result["quality_flags"].append(
+            "No commonly named resistivity curve was identified; "
+            "fluid-response interpretation is therefore limited."
+        )
+
+    # -----------------------------------------------------
+    # Reservoir screening
+    # -----------------------------------------------------
+
+    if "VSH" in data.columns and "PHI" in data.columns:
+
+        vsh = pd.to_numeric(
+            data["VSH"],
+            errors="coerce"
+        )
+
+        phi = pd.to_numeric(
+            data["PHI"],
+            errors="coerce"
+        )
+
+        valid = vsh.notna() & phi.notna()
+
+        if valid.sum() > 0:
+
+            # Relative screening only.
+            # These are not definitive pay cutoffs.
+            vsh_limit = float(vsh[valid].quantile(0.40))
+            phi_limit = float(phi[valid].quantile(0.60))
+
+            reservoir_flag = (
+                valid
+                & (vsh <= vsh_limit)
+                & (phi >= phi_limit)
+            )
+
+            fraction = float(reservoir_flag.mean())
+
+            result["reservoir_intervals"].append({
+                "type": "relative reservoir screening",
+                "VSH_threshold": round(vsh_limit, 4),
+                "PHI_threshold": round(phi_limit, 4),
+                "sample_fraction": round(fraction, 3),
+            })
+
+            result["findings"].append(
+                "Relative reservoir screening identifies "
+                f"approximately {fraction * 100:.1f}% of samples "
+                "with comparatively lower shale volume and "
+                "higher porosity within this dataset."
+            )
+
+            result["recommendations"].append(
+                "Review the identified intervals against the "
+                "original logs and geological context before "
+                "classifying them as reservoir/pay."
+            )
+
+    elif "GR" in data.columns:
+
+        result["recommendations"].append(
+            "Use the relative low-GR intervals as an initial "
+            "reservoir-screening guide and verify them using "
+            "porosity and resistivity where available."
+        )
+
+    # -----------------------------------------------------
+    # General recommendations
+    # -----------------------------------------------------
+
+    if "GR" not in data.columns:
+        result["recommendations"].append(
+            "Upload or provide Gamma Ray data for stronger "
+            "lithology and shale-volume interpretation."
+        )
+
+    if "RHOB" not in data.columns or "NPHI" not in data.columns:
+        result["recommendations"].append(
+            "RHOB and NPHI coverage would improve "
+            "lithology and porosity interpretation."
+        )
+
+    if not result["findings"]:
+        result["findings"].append(
+            "Insufficient recognized log information is "
+            "available for automated geoscience interpretation."
+        )
+
+    return result
+
+def identify_geoscience_intervals(df, bin_size=25):
+    """
+    Deterministic interval-based geological screening.
+
+    Uses relative statistics from the uploaded well only.
+    This is a screening tool, not a definitive reservoir/pay evaluation.
+    """
+
+    data = df.copy()
+    data.columns = [str(c).upper().strip() for c in data.columns]
+
+    # -----------------------------
+    # Identify depth curve
+    # -----------------------------
+    depth_col = next(
+        (c for c in ["DEPTH", "DEPT", "MD", "TVD"] if c in data.columns),
+        None
+    )
+
+    if depth_col is None:
+        return {
+            "success": False,
+            "message": "No recognized depth curve was found."
+        }
+
+    data[depth_col] = pd.to_numeric(data[depth_col], errors="coerce")
+    data = data.dropna(subset=[depth_col]).sort_values(depth_col)
+
+    if data.empty:
+        return {
+            "success": False,
+            "message": "No valid depth values are available."
+        }
+
+    # -----------------------------
+    # Detect available curves
+    # -----------------------------
+    gr_col = next(
+        (c for c in ["GR", "GAMMA", "GAMMA_RAY"] if c in data.columns),
+        None
+    )
+
+    rhob_col = next(
+        (c for c in ["RHOB", "RHOZ", "DENSITY"] if c in data.columns),
+        None
+    )
+
+    nphi_col = next(
+        (c for c in ["NPHI", "NPOR", "NEUTRON"] if c in data.columns),
+        None
+    )
+
+    pef_col = next(
+        (c for c in ["PEF", "PEFZ"] if c in data.columns),
+        None
+    )
+
+    vsh_col = next(
+        (c for c in ["VSH", "VCL", "SHALE_VOLUME"] if c in data.columns),
+        None
+    )
+
+    phi_col = next(
+        (c for c in ["PHI", "POROSITY", "DPHI"] if c in data.columns),
+        None
+    )
+
+    # -----------------------------
+    # Numeric conversion
+    # -----------------------------
+    for col in [gr_col, rhob_col, nphi_col, pef_col, vsh_col, phi_col]:
+        if col:
+            data[col] = pd.to_numeric(data[col], errors="coerce")
+
+    # -----------------------------
+    # Create depth bins
+    # -----------------------------
+    min_depth = float(data[depth_col].min())
+    max_depth = float(data[depth_col].max())
+
+    if max_depth <= min_depth:
+        return {
+            "success": False,
+            "message": "Depth range is insufficient for interval analysis."
+        }
+
+    data["_INTERVAL"] = (
+        ((data[depth_col] - min_depth) / bin_size)
+        .astype(int)
+        * bin_size
+        + min_depth
+    )
+
+    # -----------------------------
+    # Aggregate each interval
+    # -----------------------------
+    aggregations = {}
+
+    for col in [gr_col, rhob_col, nphi_col, pef_col, vsh_col, phi_col]:
+        if col:
+            aggregations[col] = "median"
+
+    if not aggregations:
+        return {
+            "success": False,
+            "message": "No recognized geological log curves are available."
+        }
+
+    grouped = data.groupby("_INTERVAL").agg(aggregations)
+
+    counts = data.groupby("_INTERVAL")[depth_col].count()
+    grouped["SAMPLES"] = counts
+
+    grouped["START_DEPTH"] = grouped.index
+    grouped["END_DEPTH"] = grouped["START_DEPTH"] + bin_size
+
+    # -----------------------------
+    # Relative GR screening
+    # -----------------------------
+    if gr_col and grouped[gr_col].notna().sum() >= 3:
+
+        gr_low = grouped[gr_col].quantile(0.30)
+        gr_high = grouped[gr_col].quantile(0.70)
+
+        grouped["GR_SCORE"] = (
+            1
+            - (
+                (grouped[gr_col] - grouped[gr_col].min())
+                /
+                (
+                    grouped[gr_col].max()
+                    - grouped[gr_col].min()
+                    + 1e-9
+                )
+            )
+        )
+
+        grouped["LOW_GR"] = grouped[gr_col] <= gr_low
+        grouped["HIGH_GR"] = grouped[gr_col] >= gr_high
+
+    else:
+        grouped["GR_SCORE"] = 0.0
+        grouped["LOW_GR"] = False
+        grouped["HIGH_GR"] = False
+
+    # -----------------------------
+    # Supporting RHOB / NPHI evidence
+    # -----------------------------
+    grouped["SUPPORT_SCORE"] = 0.0
+
+    if rhob_col and grouped[rhob_col].notna().sum() >= 3:
+
+        rhob_min = grouped[rhob_col].min()
+        rhob_max = grouped[rhob_col].max()
+
+        rhob_score = (
+            1
+            - (
+                (grouped[rhob_col] - rhob_min)
+                /
+                (rhob_max - rhob_min + 1e-9)
+            )
+        )
+
+        grouped["SUPPORT_SCORE"] += rhob_score.fillna(0) * 0.5
+
+    if nphi_col and grouped[nphi_col].notna().sum() >= 3:
+
+        nphi_min = grouped[nphi_col].min()
+        nphi_max = grouped[nphi_col].max()
+
+        nphi_score = (
+            1
+            - (
+                (grouped[nphi_col] - nphi_min)
+                /
+                (nphi_max - nphi_min + 1e-9)
+            )
+        )
+
+        grouped["SUPPORT_SCORE"] += nphi_score.fillna(0) * 0.5
+
+    # -----------------------------
+    # Combined screening score
+    # -----------------------------
+    grouped["SCREENING_SCORE"] = (
+        grouped["GR_SCORE"] * 0.70
+        + grouped["SUPPORT_SCORE"] * 0.30
+    )
+
+    # Only lower-GR intervals are candidates
+    grouped["CANDIDATE"] = (
+        grouped["LOW_GR"]
+        & (grouped["SAMPLES"] >= max(3, int(data.shape[0] * 0.001)))
+    )
+
+    # -----------------------------
+    # Interpretation
+    # -----------------------------
+    def interpret_interval(row):
+
+        if row["HIGH_GR"]:
+            return "Higher-GR / shale-prone screening interval"
+
+        if row["CANDIDATE"]:
+            if rhob_col and nphi_col:
+                return (
+                    "Lower-GR interval with RHOB-NPHI supporting evidence"
+                )
+
+            if rhob_col or nphi_col:
+                return (
+                    "Lower-GR interval with supporting log evidence"
+                )
+
+            return "Lower-GR / cleaner-interval screening candidate"
+
+        return "Background interval"
+
+    grouped["INTERPRETATION"] = grouped.apply(
+        interpret_interval,
+        axis=1
+    )
+
+    # -----------------------------
+    # Rank candidate intervals
+    # -----------------------------
+    candidates = grouped[grouped["CANDIDATE"]].copy()
+
+    candidates = candidates.sort_values(
+        "SCREENING_SCORE",
+        ascending=False
+    )
+
+    # Keep top 5
+    candidates = candidates.head(5)
+
+    # -----------------------------
+    # Output table
+    # -----------------------------
+    output_columns = [
+        "START_DEPTH",
+        "END_DEPTH",
+        "SAMPLES",
+        "SCREENING_SCORE",
+        "INTERPRETATION"
+    ]
+
+    for col in [
+        gr_col,
+        rhob_col,
+        nphi_col,
+        pef_col,
+        vsh_col,
+        phi_col
+    ]:
+        if col and col in candidates.columns:
+            output_columns.insert(
+                3,
+                col
+            )
+
+    output_columns = list(dict.fromkeys(output_columns))
+
+    candidates = candidates[output_columns].reset_index(drop=True)
+
+    return {
+        "success": True,
+        "depth_column": depth_col,
+        "bin_size": bin_size,
+        "total_intervals": len(grouped),
+        "candidate_intervals": candidates,
+        "all_intervals": grouped.reset_index(drop=True),
+        "available_curves": {
+            "GR": gr_col,
+            "RHOB": rhob_col,
+            "NPHI": nphi_col,
+            "PEF": pef_col,
+            "VSH": vsh_col,
+            "PHI": phi_col
+        }
+    }
 
 # =========================================================
 # SESSION STATE
@@ -1212,6 +1949,12 @@ if "df" not in st.session_state:
 
 if "filename" not in st.session_state:
     st.session_state.filename = None
+
+# =========================================================
+# ML AGENT
+# =========================================================
+
+ml_agent = MLAgent()
 
 
 # =========================================================
@@ -1254,7 +1997,9 @@ with st.sidebar:
             "🚨 Outliers",
             "🧮 Petrophysics",
             "📈 Log Viewer",
+            "🧠 Geoscience Agent",
             "🤖 AI & ML",
+            "🤖 ML Agent",
             "📑 Report",
         ],
         label_visibility="collapsed",
@@ -1913,6 +2658,8 @@ elif page == "📊 QC":
         st.info(
             "No numeric curves are available."
         )
+
+
 # =========================================================
 # NORMALIZATION
 # =========================================================
@@ -3527,7 +4274,7 @@ elif page == "🧮 Petrophysics":
             mime="text/csv",
         )
 
-# =========================================================
+## =========================================================
 # LOG VIEWER
 # =========================================================
 
@@ -3543,6 +4290,33 @@ elif page == "📈 Log Viewer":
             "Upload a CSV or LAS dataset first."
         )
         st.stop()
+
+    # -----------------------------------------------------
+    # GEOSCIENCE AGENT INTERVAL
+    # -----------------------------------------------------
+
+    agent_interval = None
+
+    try:
+
+        agent_result = identify_geoscience_intervals(
+            df,
+            bin_size=25
+        )
+
+        if agent_result["success"]:
+
+            candidate_intervals = agent_result[
+                "candidate_intervals"
+            ]
+
+            if not candidate_intervals.empty:
+
+                agent_interval = candidate_intervals.iloc[0]
+
+    except Exception:
+
+        agent_interval = None
 
     st.markdown(
         """
@@ -3605,6 +4379,7 @@ elif page == "📈 Log Viewer":
             f"The column `{depth_column}` does not contain "
             "valid numeric depth values."
         )
+
         st.stop()
 
     depth_min = float(
@@ -3631,7 +4406,11 @@ elif page == "📈 Log Viewer":
             "Start Depth",
             min_value=depth_min,
             max_value=depth_max,
-            value=depth_min,
+            value=(
+                float(agent_interval["START_DEPTH"])
+                if agent_interval is not None
+                else depth_min
+            ),
         )
 
     with c2:
@@ -3640,7 +4419,41 @@ elif page == "📈 Log Viewer":
             "End Depth",
             min_value=depth_min,
             max_value=depth_max,
-            value=depth_max,
+            value=(
+                float(agent_interval["END_DEPTH"])
+                if agent_interval is not None
+                else depth_max
+            ),
+        )
+
+    # -----------------------------------------------------
+    # AGENT RECOMMENDATION
+    # -----------------------------------------------------
+
+    if agent_interval is not None:
+
+        agent_start = float(
+            agent_interval["START_DEPTH"]
+        )
+
+        agent_end = float(
+            agent_interval["END_DEPTH"]
+        )
+
+        st.success(
+            f"""
+            🧠 **Geoscience Agent recommended interval:**  
+            **{agent_start:.2f} – {agent_end:.2f}**
+
+            **Interpretation:** {agent_interval["INTERPRETATION"]}
+
+            **Relative screening score:** 
+            {float(agent_interval["SCREENING_SCORE"]):.3f}
+
+            The viewer has automatically centered the selected
+            depth range on this screening interval. You can
+            manually change the depth range above.
+            """
         )
 
     if start_depth > end_depth:
@@ -3648,6 +4461,7 @@ elif page == "📈 Log Viewer":
         st.error(
             "Start Depth must be less than End Depth."
         )
+
         st.stop()
 
     # -----------------------------------------------------
@@ -3984,6 +4798,39 @@ elif page == "📈 Log Viewer":
         zeroline=False,
     )
 
+        # -----------------------------------------------------
+    # GEOSCIENCE AGENT INTERVAL HIGHLIGHT
+    # -----------------------------------------------------
+
+    if agent_interval is not None:
+
+        agent_start = float(
+            agent_interval["START_DEPTH"]
+        )
+
+        agent_end = float(
+            agent_interval["END_DEPTH"]
+        )
+
+        # Only show highlight if it overlaps the
+        # currently selected depth window.
+        if (
+            agent_end >= start_depth
+            and agent_start <= end_depth
+        ):
+
+            fig.add_hrect(
+                y0=max(agent_start, start_depth),
+                y1=min(agent_end, end_depth),
+                fillcolor="rgba(255, 193, 7, 0.20)",
+                line_width=2,
+                line_dash="dash",
+                annotation_text="🧠 Agent Screening Interval",
+                annotation_position="top left",
+                row="all",
+                col="all",
+            )
+
     fig.update_layout(
         height=plot_height,
         hovermode="closest",
@@ -4014,6 +4861,44 @@ elif page == "📈 Log Viewer":
         fig,
         width="stretch",
     )
+
+        # -----------------------------------------------------
+    # AGENT INTERPRETATION
+    # -----------------------------------------------------
+
+    if agent_interval is not None:
+
+        st.markdown(
+            "### 🧠 Geoscience Agent Interpretation"
+        )
+
+        agent_start = float(
+            agent_interval["START_DEPTH"]
+        )
+
+        agent_end = float(
+            agent_interval["END_DEPTH"]
+        )
+
+        agent_score = float(
+            agent_interval["SCREENING_SCORE"]
+        )
+
+        st.info(
+            f"""
+            **Screening interval:** {agent_start:.2f} – {agent_end:.2f}
+
+            **Relative screening score:** {agent_score:.3f}
+
+            **Interpretation:** 
+            {agent_interval["INTERPRETATION"]}
+
+            This interval was selected using deterministic,
+            relative log-response criteria from the uploaded
+            well. It should be treated as a screening candidate,
+            not a confirmed reservoir or pay interval.
+            """
+        )
 
     # -----------------------------------------------------
     # SELECTED INTERVAL SUMMARY
@@ -4107,6 +4992,466 @@ elif page == "📈 Log Viewer":
         ),
         mime="text/csv",
     )
+elif page == "🧠 Geoscience Agent":
+
+    st.markdown(
+        """
+        <div class="geoai-header">
+            <h1>🧠 Geoscience Agent</h1>
+            <p>
+                Automated well-log screening and geoscience interpretation
+                based on the available dataset.
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    df = st.session_state.get("df")
+
+    if df is None or df.empty:
+
+        st.warning(
+            "Please upload a CSV or LAS well-log dataset "
+            "from the sidebar before running the Geoscience Agent."
+        )
+
+    else:
+
+        st.success(
+            f"Active dataset: {st.session_state.get('filename', 'Well Log')}"
+        )
+
+        # -------------------------------------------------
+        # RUN GEOSCIENCE ANALYSIS
+        # -------------------------------------------------
+
+        analysis = run_geoscience_analysis(df)
+
+        if analysis["status"] == "success":
+
+            # =================================================
+            # DATA OVERVIEW
+            # =================================================
+
+            st.markdown("## 📊 Well Data Overview")
+
+            summary = analysis["data_summary"]
+
+            col1, col2, col3, col4 = st.columns(4)
+
+            with col1:
+                st.metric(
+                    "Samples",
+                    f"{summary.get('rows', 0):,}"
+                )
+
+            with col2:
+                st.metric(
+                    "Logs / Columns",
+                    summary.get("columns", 0)
+                )
+
+            with col3:
+                st.metric(
+                    "Missing Values",
+                    f"{summary.get('missing_values', 0):,}"
+                )
+
+            with col4:
+                st.metric(
+                    "Duplicate Rows",
+                    f"{summary.get('duplicate_rows', 0):,}"
+                )
+
+            # =================================================
+            # DEPTH
+            # =================================================
+
+            if "depth_min" in summary:
+
+                st.info(
+                    f"**Depth interval:** "
+                    f"{summary['depth_min']:.2f} – "
+                    f"{summary['depth_max']:.2f} "
+                    f"({summary.get('depth_column', 'DEPTH')})"
+                )
+
+            # =================================================
+            # LOG AVAILABILITY
+            # =================================================
+
+            st.markdown("## 📚 Available Well Logs")
+
+            available_logs = []
+
+            for log_name, info in analysis["log_availability"].items():
+
+                if info["available"]:
+
+                    available_logs.append(
+                        {
+                            "Log": log_name,
+                            "Valid Samples": info["valid_samples"],
+                            "Missing (%)": round(
+                                info["missing_percent"], 2
+                            ),
+                        }
+                    )
+
+            if available_logs:
+
+                log_df = pd.DataFrame(available_logs)
+
+                st.dataframe(
+                    log_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    height=min(
+                        400,
+                        80 + len(log_df) * 40
+                    ),
+                )
+
+            else:
+
+                st.warning(
+                    "No recognized standard well-log curves "
+                    "were identified."
+                )
+
+            # =================================================
+            # DATA QUALITY
+            # =================================================
+
+            st.markdown("## 🔍 Data Quality Assessment")
+
+            if analysis["quality_flags"]:
+
+                for flag in analysis["quality_flags"]:
+
+                    st.warning(
+                        f"⚠️ {flag}"
+                    )
+
+            else:
+
+                st.success(
+                    "No major automated data-quality flags "
+                    "were identified."
+                )
+
+            # =================================================
+            # LITHOLOGY
+            # =================================================
+
+            st.markdown("## 🪨 Lithology Interpretation")
+
+            if analysis["lithology"]:
+
+                for item in analysis["lithology"]:
+
+                    if item.get("method") == "relative GR screening":
+
+                        st.write(
+                            "The agent uses a **relative Gamma Ray "
+                            "screening approach** rather than applying "
+                            "a universal geological cutoff."
+                        )
+
+                        c1, c2, c3 = st.columns(3)
+
+                        with c1:
+                            st.metric(
+                                "Lower-GR Threshold",
+                                f"{item['low_GR_threshold']:.2f}"
+                            )
+
+                        with c2:
+                            st.metric(
+                                "Higher-GR Threshold",
+                                f"{item['high_GR_threshold']:.2f}"
+                            )
+
+                        with c3:
+                            st.metric(
+                                "Lower-GR Samples",
+                                f"{item['lower_GR_fraction'] * 100:.1f}%"
+                            )
+
+            else:
+
+                st.info(
+                    "Lithology interpretation is limited because "
+                    "Gamma Ray data are unavailable."
+                )
+
+            # =================================================
+            # PETROPHYSICAL INTERPRETATION
+            # =================================================
+
+            st.markdown("## 🧮 Petrophysical Interpretation")
+
+            if analysis["petrophysics"]:
+
+                petro_df = pd.DataFrame(
+                    analysis["petrophysics"]
+                )
+
+                st.table(
+                    petro_df
+                )
+
+                st.caption(
+                    "Note: NPHI is treated as a neutron-log response "
+                    "unless a calculated porosity curve is explicitly "
+                    "available in the dataset."
+                )
+
+            else:
+
+                st.info(
+                    "No recognized porosity or shale-volume "
+                    "parameters were available for automated summary."
+                )
+
+            # =================================================
+            # RESERVOIR SCREENING
+            # =================================================
+
+            st.markdown("## 🛢️ Reservoir Screening")
+
+            if analysis["reservoir_intervals"]:
+
+                for interval in analysis["reservoir_intervals"]:
+
+                    st.info(
+                        f"""
+                        **Relative reservoir screening**
+
+                        VSH threshold: `{interval['VSH_threshold']}`
+
+                        PHI threshold: `{interval['PHI_threshold']}`
+
+                        Samples meeting the relative screening criteria:
+                        **{interval['sample_fraction'] * 100:.1f}%**
+                        """
+                    )
+
+                st.caption(
+                    "⚠️ This is a screening indicator only and must not "
+                    "be interpreted as definitive pay, reserves, or "
+                    "production prediction."
+                )
+
+            else:
+
+                st.info(
+                    "A combined VSH + PHI reservoir screen could not "
+                    "be calculated from the available data."
+                )
+
+            # =================================================
+            # INTERVAL-BASED GEOSCIENCE SCREENING
+            # =================================================
+
+            st.markdown(
+                "## 📍 Interval-Based Geoscience Screening"
+            )
+
+            interval_result = identify_geoscience_intervals(
+                df,
+                bin_size=25
+            )
+
+            if interval_result["success"]:
+
+                st.write(
+                    f"""
+                    The agent divided the well into approximately
+                    **{interval_result['bin_size']} depth-unit intervals**
+                    and ranked intervals using deterministic,
+                    relative log-response criteria.
+                    """
+                )
+
+                candidates = interval_result["candidate_intervals"]
+
+                if not candidates.empty:
+
+                    display_candidates = candidates.copy()
+
+                    # Make screening score easier to read
+                    if "SCREENING_SCORE" in display_candidates.columns:
+
+                        display_candidates["SCREENING_SCORE"] = (
+                            display_candidates["SCREENING_SCORE"]
+                            .astype(float)
+                            .round(3)
+                        )
+
+                    # Round numeric log values
+                    for column in display_candidates.columns:
+
+                        if column not in [
+                            "INTERPRETATION"
+                        ]:
+
+                            if pd.api.types.is_numeric_dtype(
+                                display_candidates[column]
+                            ):
+
+                                display_candidates[column] = (
+                                    display_candidates[column]
+                                    .round(3)
+                                )
+
+                    st.success(
+                        f"Identified {len(candidates)} "
+                        "relative screening candidate interval(s)."
+                    )
+
+                    st.dataframe(
+                        display_candidates,
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+                    st.caption(
+                        "⚠️ These are relative screening candidates, "
+                        "not confirmed reservoir or pay intervals."
+                    )
+
+                    # -----------------------------------------
+                    # TOP INTERVAL
+                    # -----------------------------------------
+
+                    top = candidates.iloc[0]
+
+                    st.markdown(
+                        "### ⭐ Highest-Ranked Screening Interval"
+                    )
+
+                    top_start = float(
+                        top["START_DEPTH"]
+                    )
+
+                    top_end = float(
+                        top["END_DEPTH"]
+                    )
+
+                    top_score = float(
+                        top["SCREENING_SCORE"]
+                    )
+
+                    st.info(
+                        f"""
+                        **Depth:** {top_start:.2f} – {top_end:.2f}
+
+                        **Relative screening score:** {top_score:.3f}
+
+                        **Interpretation:** {top["INTERPRETATION"]}
+                        """
+                    )
+
+                else:
+
+                    st.info(
+                        "No lower-GR intervals met the automated "
+                        "screening criteria."
+                    )
+
+            else:
+
+                st.warning(
+                    interval_result["message"]
+                )
+
+            # =================================================
+            # KEY GEOLOGICAL FINDINGS
+            # =================================================
+
+            st.markdown("## 🔬 Key Geological Findings")
+
+            for finding in analysis["findings"]:
+
+                st.markdown(
+                    f"- {finding}"
+                )
+
+            # Add interval-based finding
+            if interval_result["success"]:
+
+                candidates = interval_result[
+                    "candidate_intervals"
+                ]
+
+                if not candidates.empty:
+
+                    top = candidates.iloc[0]
+
+                    st.markdown(
+                        f"- The highest-ranked relative screening "
+                        f"interval occurs at approximately "
+                        f"**{float(top['START_DEPTH']):.2f}–"
+                        f"{float(top['END_DEPTH']):.2f}** depth units."
+                    )
+
+            # =================================================
+            # RECOMMENDATIONS
+            # =================================================
+
+            st.markdown("## 💡 Geoscience Recommendations")
+
+            for recommendation in analysis["recommendations"]:
+
+                st.markdown(
+                    f"- {recommendation}"
+                )
+
+            if interval_result["success"]:
+
+                candidates = interval_result[
+                    "candidate_intervals"
+                ]
+
+                if not candidates.empty:
+
+                    st.markdown(
+                        "- Review the ranked intervals against "
+                        "formation tops, lithology, core/cuttings and "
+                        "other available well information."
+                    )
+
+            # =================================================
+            # FINAL INTERPRETATION
+            # =================================================
+
+            st.markdown(
+                "## 🧠 Integrated Geoscience Interpretation"
+            )
+
+            st.success(
+                """
+                The Geoscience Agent has completed a deterministic
+                screening of the available well-log dataset.
+
+                The interval-based screening identifies relative
+                lower-GR intervals using the statistical behaviour
+                of the uploaded well. RHOB, NPHI and other available
+                curves are used only as supporting evidence.
+
+                Where resistivity is unavailable, fluid and
+                hydrocarbon-response interpretation remains limited.
+
+                These results are screening indicators rather than
+                definitive reservoir, pay, reserve or production
+                predictions. Geological conclusions should be
+                validated against formation context, core/cuttings
+                information, regional geology and professional
+                interpretation.
+                """
+            )
 
 # =========================================================
 # AI & ML
@@ -4124,6 +5469,32 @@ elif page == "🤖 AI & ML":
             "Upload a CSV or LAS dataset first."
         )
         st.stop()
+
+    # -----------------------------------------------------
+    # GEOSCIENCE AGENT INTERVAL
+    # -----------------------------------------------------
+
+    agent_interval = None
+
+    try:
+
+        agent_result = identify_geoscience_intervals(
+            df,
+            bin_size=25
+        )
+
+        if agent_result["success"]:
+
+            candidate_intervals = agent_result[
+                "candidate_intervals"
+            ]
+
+            if not candidate_intervals.empty:
+
+                agent_interval = candidate_intervals.iloc[0]
+
+    except Exception:
+        agent_interval = None
 
     st.markdown(
         """
@@ -4224,6 +5595,7 @@ elif page == "🤖 AI & ML":
 
     preferred_targets = [
         "PHI",
+        "Phi",
         "PHIE",
         "POROSITY",
         "POR",
@@ -4297,6 +5669,29 @@ elif page == "🤖 AI & ML":
             "Please select at least one input feature."
         )
         st.stop()
+
+        # -----------------------------------------------------
+    # ML AGENT - DATASET READINESS
+    # -----------------------------------------------------
+
+    ml_readiness = ml_agent.evaluate_readiness(
+        df=df,
+        target=target,
+        features=selected_features,
+    )
+
+    with st.expander(
+        "🧠 ML Agent — Dataset Readiness",
+        expanded=True,
+    ):
+
+        st.markdown(ml_readiness)
+
+        st.caption(
+            "The ML Agent performs deterministic readiness "
+            "checks using the currently selected target and "
+            "input curves. It does not modify the dataset."
+        )
 
     # -----------------------------------------------------
     # TRAINING SETTINGS
@@ -4789,6 +6184,27 @@ elif page == "🤖 AI & ML":
         st.session_state.ml_results
     )
 
+        # -----------------------------------------------------
+    # ML AGENT - MODEL DIAGNOSTICS
+    # -----------------------------------------------------
+
+    ml_diagnostic = ml_agent.diagnose_model_performance(
+        results_df
+    )
+
+    with st.expander(
+        "🧠 ML Agent — Model Performance Diagnosis",
+        expanded=True,
+    ):
+
+        st.markdown(ml_diagnostic)
+
+        st.caption(
+            "The ML Agent interprets the supplied model "
+            "metrics. It does not alter or recalculate "
+            "the model results."
+        )
+
     st.markdown(
         "### 3️⃣ Model Evaluation"
     )
@@ -4849,7 +6265,7 @@ elif page == "🤖 AI & ML":
             st.metric(
                 "Highest R²",
                 f"{best_r2_model['R²']:.4f}",
-                best_r2_model.name,
+                best_r2_model["Model"],
             )
 
     # Lowest RMSE
@@ -4862,7 +6278,7 @@ elif page == "🤖 AI & ML":
             st.metric(
                 "Lowest RMSE",
                 f"{best_rmse_model['RMSE']:.4f}",
-                best_rmse_model.name,
+                best_rmse_model["Model"],
             )
 
     # Lowest MAE
@@ -4875,7 +6291,7 @@ elif page == "🤖 AI & ML":
             st.metric(
                 "Lowest MAE",
                 f"{best_mae_model['MAE']:.4f}",
-                best_mae_model.name,
+                best_mae_model["Model"],
             )
 
     # -----------------------------------------------------
@@ -4978,6 +6394,24 @@ elif page == "🤖 AI & ML":
     absolute_error = np.abs(
         residuals
     )
+
+        # -----------------------------------------------------
+    # ML AGENT - RESIDUAL DIAGNOSTICS
+    # -----------------------------------------------------
+
+    ml_residual_diagnostic = ml_agent.diagnose_residuals(
+        y_actual,
+        y_prediction,
+    )
+
+    with st.expander(
+        "🧠 ML Agent — Residual Diagnosis",
+        expanded=False,
+    ):
+
+        st.markdown(
+            ml_residual_diagnostic
+        )
 
     # -----------------------------------------------------
     # ACTUAL VS PREDICTED
@@ -5451,6 +6885,30 @@ elif page == "🤖 AI & ML":
                         drop=True
                     )
                 )
+
+                                # -------------------------------------------------
+                # ML AGENT - FEATURE IMPORTANCE INTERPRETATION
+                # -------------------------------------------------
+
+                ml_feature_diagnostic = (
+                    ml_agent.interpret_feature_importance(
+                        importance[
+                            [
+                                "Feature",
+                                "Importance",
+                            ]
+                        ]
+                    )
+                )
+
+                with st.expander(
+                    "🧠 ML Agent — Feature Interpretation",
+                    expanded=False,
+                ):
+
+                    st.markdown(
+                        ml_feature_diagnostic
+                    )
 
                 # Calculate percentage contribution
                 total_importance = (
@@ -7975,6 +9433,170 @@ elif page == "🤖 AI & ML":
             ),
             mime="text/csv",
         )
+
+        # =========================================================
+# ML AGENT
+# =========================================================
+
+elif page == "🤖 ML Agent":
+
+    st.markdown(
+        '<div class="section-title">🤖 ML Agent</div>',
+        unsafe_allow_html=True,
+    )
+
+    if df is None:
+        st.info(
+            "Upload a CSV or LAS dataset first."
+        )
+        st.stop()
+
+    st.markdown(
+        """
+        The ML Agent evaluates dataset readiness and interprets
+        machine-learning model performance using deterministic
+        analysis from the uploaded well-log data.
+        """
+    )
+
+    # -----------------------------------------------------
+    # INITIALIZE ML AGENT
+    # -----------------------------------------------------
+
+    ml_agent = MLAgent()
+
+    # -----------------------------------------------------
+    # DATASET READINESS
+    # -----------------------------------------------------
+
+    st.markdown("### 📋 Dataset Readiness")
+
+    preferred_targets = [
+        "PHI",
+        "PHIE",
+        "POROSITY",
+        "POR",
+        "VSH",
+        "SW",
+    ]
+
+    target_candidates = [
+        col for col in preferred_targets
+        if col in df.columns
+    ]
+
+    if target_candidates:
+
+        agent_target = target_candidates[0]
+
+        agent_features = [
+            col for col in [
+                "GR",
+                "RHOB",
+                "NPHI",
+                "PEFZ",
+                "DT",
+                "RT",
+                "HLLD",
+                "LLD",
+                "ILD",
+                "SP",
+                "CALI",
+            ]
+            if col in df.columns
+        ]
+
+        readiness = ml_agent.evaluate_readiness(
+            df,
+            target=agent_target,
+            features=agent_features,
+        )
+
+        c1, c2, c3 = st.columns(3)
+
+        with c1:
+            st.metric(
+                "Target",
+                agent_target,
+            )
+
+        with c2:
+            st.metric(
+                "Features",
+                len(agent_features),
+            )
+
+        with c3:
+            st.metric(
+                "Usable Rows",
+                readiness["valid_rows"],
+            )
+
+        if readiness["ready"]:
+            st.success(
+                readiness["message"]
+            )
+        else:
+            st.warning(
+                readiness["message"]
+            )
+
+    else:
+
+        st.warning(
+            "No supported ML target was detected in the uploaded dataset."
+        )
+
+    # -----------------------------------------------------
+    # MODEL PERFORMANCE
+    # -----------------------------------------------------
+
+    st.markdown("### 📊 Model Performance Interpretation")
+
+    results_df = st.session_state.get(
+        "ml_results"
+    )
+
+    if (
+        results_df is not None
+        and not results_df.empty
+    ):
+
+        st.dataframe(
+            results_df,
+            width="stretch",
+            hide_index=True,
+        )
+
+        diagnosis = ml_agent.diagnose_model_performance(
+            results_df
+        )
+
+        st.markdown(
+            "### 🧠 ML Agent Interpretation"
+        )
+
+        st.info(
+            diagnosis
+        )
+
+    else:
+
+        st.info(
+            "Train models from the 🤖 AI & ML page first. "
+            "The ML Agent will then interpret their results here."
+        )
+
+    # -----------------------------------------------------
+    # GUARDRAIL
+    # -----------------------------------------------------
+
+    st.caption(
+        "ML Agent interpretation is based on the available "
+        "dataset and validation results. Strong performance "
+        "on one validation split does not guarantee "
+        "generalization to other wells, formations, or datasets."
+    )
         
 # =========================================================
 # REPORT
