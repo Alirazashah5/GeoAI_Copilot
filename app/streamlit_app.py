@@ -39,23 +39,26 @@ from sklearn.metrics import (
     mean_absolute_error,
 )
 
-from geoai_copilot.ml_agent import MLAgent
+import streamlit as st
+from app.ml_agent import MLAgent
+import app.ml_agent as ml_module
 
-    ml_agent = MLAgent()
+# Initialize ML Agent
+ml_agent = MLAgent()
 
-    import geoai_copilot.ml_agent as ml_module
-
+# Temporary diagnostic checks
 st.write("ML module location:", ml_module.__file__)
 st.write("ML class location:", MLAgent.__module__)
+
 st.write(
     "Method exists in class:",
     hasattr(MLAgent, "diagnose_residuals")
 )
+
 st.write(
     "Method exists in instance:",
     hasattr(ml_agent, "diagnose_residuals")
-)    
-
+)
 from geoai_copilot.data import qc_summary
 
 from geoai_copilot.ml import benchmark_regressors
@@ -6416,7 +6419,7 @@ elif page == "🤖 AI & ML":
     # ML AGENT - RESIDUAL DIAGNOSTICS
     # -----------------------------------------------------
 
-        ml_residual_diagnostic = ml_agent.diagnose_residuals(
+    ml_residual_diagnostic = ml_agent.diagnose_residuals(
         y_actual,
         y_prediction,
     )
@@ -6908,7 +6911,7 @@ elif page == "🤖 AI & ML":
                 # -------------------------------------------------
 
                 ml_feature_diagnostic = (
-                    ml_agent.interpret_feature_importance(
+                ml_agent.interpret_feature_importance(
                         importance[
                             [
                                 "Feature",

@@ -1,14 +1,16 @@
-```python
+
 """
 geoai_copilot/ml_agent.py
 -------------------------
 Multi-agent framework for GeoAI Copilot.
 
 Includes:
-1. GeoscienceAgent: Domain evaluation of log physics, mineralogy, multi-well
-   correlations, and petrophysical cut-off evaluations (Gross, Net Reservoir, Net Pay).
+1. GeoscienceAgent: Domain evaluation of log physics, mineralogy,
+   multi-well correlations, and petrophysical cut-off evaluations
+   (Gross, Net Reservoir, Net Pay).
+
 2. MLAgent: Dataset readiness checks, model performance diagnostics,
-   and residual evaluation.
+   feature importance interpretation, and residual evaluation.
 """
 
 import pandas as pd
@@ -17,8 +19,8 @@ import numpy as np
 
 class GeoscienceAgent:
     """
-    Agent responsible for petrophysical, lithological, multi-well correlation,
-    and cut-off interpretation insights.
+    Agent responsible for petrophysical, lithological, multi-well
+    correlation, and cut-off interpretation insights.
     """
 
     def __init__(self, name="GeoAgent"):
@@ -28,10 +30,12 @@ class GeoscienceAgent:
         """Analyze dataset for geological log suitability."""
 
         logs = df.columns.tolist()
+
         key_logs = [
             l for l in ["GR", "RHOB", "NPHI", "RT", "DT", "PEFZ"]
             if l in logs
         ]
+
         missing = [
             l for l in ["GR", "RHOB", "NPHI", "RT"]
             if l not in logs
@@ -41,7 +45,8 @@ class GeoscienceAgent:
 
         if len(key_logs) >= 3:
             insights.append(
-                f"✅ Key petrophysical curves detected: **{', '.join(key_logs)}**."
+                f"✅ Key petrophysical curves detected: "
+                f"**{', '.join(key_logs)}**."
             )
 
         if missing:
@@ -74,12 +79,14 @@ class GeoscienceAgent:
                     "🟩 **Clean Formation:** Low average shale volume "
                     "(VSH < 20%). High reservoir potential."
                 )
+
             elif vsh_mean > 0.5:
                 findings.append(
                     "⚠️ **Shaly Formation:** High shale volume "
                     "(VSH > 50%). Permeability and effective porosity "
                     "may be restricted."
                 )
+
             else:
                 findings.append(
                     "🟧 **Heterogeneous / Shaly-Sand Formation:** "
@@ -88,6 +95,7 @@ class GeoscienceAgent:
 
         if "PHIE" in df.columns:
             phie_mean = df["PHIE"].mean()
+
             findings.append(
                 f"📊 **Average Effective Porosity (PHIE):** {phie_mean:.1%}"
             )
@@ -125,6 +133,7 @@ class GeoscienceAgent:
             well_df[depth_col] = pd.to_numeric(
                 well_df[depth_col], errors="coerce"
             )
+
             well_df[log_curve] = pd.to_numeric(
                 well_df[log_curve], errors="coerce"
             )
@@ -242,12 +251,16 @@ class GeoscienceAgent:
             )
 
             avg_phi_pay = (
-                valid_rows.loc[valid_rows["is_pay"], "PHIE"].mean()
+                valid_rows.loc[
+                    valid_rows["is_pay"], "PHIE"
+                ].mean()
                 if pay_samples > 0 else 0
             )
 
             avg_sw_pay = (
-                valid_rows.loc[valid_rows["is_pay"], "SW"].mean()
+                valid_rows.loc[
+                    valid_rows["is_pay"], "SW"
+                ].mean()
                 if pay_samples > 0 else 0
             )
 
@@ -268,7 +281,7 @@ class GeoscienceAgent:
 class MLAgent:
     """
     Agent responsible for model diagnostics, dataset readiness checks,
-    and metric evaluations.
+    feature importance interpretation, and metric evaluations.
     """
 
     def __init__(self, name="MLAgent"):
@@ -334,11 +347,13 @@ class MLAgent:
                 "does not by itself demonstrate generalization to other "
                 "wells or formations."
             )
+
         elif best_model["R²"] > 0.60:
             insights.append(
                 "📈 **Moderate Fit:** Captures primary trend. Consider "
                 "feature engineering (e.g., depth gradients or log ratios)."
             )
+
         else:
             insights.append(
                 "⚠️ **Weak Fit:** Check for non-linear log responses, "
@@ -360,6 +375,119 @@ class MLAgent:
 
         return "\n\n".join(insights)
 
+    # -------------------------------------------------
+    # ML AGENT - FEATURE IMPORTANCE INTERPRETATION
+    # -------------------------------------------------
+
+    def interpret_feature_importance(
+        self,
+        feature_importance,
+        top_n: int = 10
+    ) -> str:
+        """
+        Interpret feature importance values from a trained ML model.
+
+        Accepts:
+        - Pandas DataFrame with Feature and Importance columns
+        - Dictionary of feature importance values
+        - Two-column array/list of feature and importance values
+        """
+
+        if feature_importance is None:
+            return "No feature importance data available."
+
+        try:
+            if isinstance(feature_importance, pd.DataFrame):
+
+                if feature_importance.empty:
+                    return "No feature importance data available."
+
+                if {"Feature", "Importance"}.issubset(
+                    feature_importance.columns
+                ):
+                    importance_df = feature_importance[
+                        ["Feature", "Importance"]
+                    ].copy()
+
+                else:
+                    return (
+                        "Feature importance DataFrame must contain "
+                        "'Feature' and 'Importance' columns."
+                    )
+
+            elif isinstance(feature_importance, dict):
+
+                importance_df = pd.DataFrame({
+                    "Feature": list(feature_importance.keys()),
+                    "Importance": list(feature_importance.values())
+                })
+
+            else:
+
+                importance_df = pd.DataFrame(
+                    feature_importance,
+                    columns=["Feature", "Importance"]
+                )
+
+            importance_df["Importance"] = pd.to_numeric(
+                importance_df["Importance"],
+                errors="coerce"
+            )
+
+            importance_df = importance_df.dropna(
+                subset=["Importance"]
+            )
+
+            if importance_df.empty:
+                return "No valid numerical feature importance values found."
+
+            importance_df = importance_df.sort_values(
+                "Importance",
+                ascending=False
+            ).head(top_n)
+
+            total_importance = importance_df["Importance"].sum()
+
+            insights = [
+                "### 🧠 Feature Importance Interpretation",
+                "",
+                "**Most influential model features:**"
+            ]
+
+            for _, row in importance_df.iterrows():
+
+                percentage = (
+                    row["Importance"] / total_importance * 100
+                    if total_importance > 0 else 0
+                )
+
+                insights.append(
+                    f"- **{row['Feature']}**: "
+                    f"{row['Importance']:.4f} "
+                    f"({percentage:.1f}%)"
+                )
+
+            insights.extend([
+                "",
+                "**ML Agent Recommendation:**",
+                "Prioritize influential features when investigating "
+                "model behaviour. Feature importance indicates model "
+                "dependence, not necessarily geological causation."
+            ])
+
+            return "\n".join(insights)
+
+        except (TypeError, ValueError, KeyError) as exc:
+
+            return (
+                "Unable to interpret feature importance data: "
+                f"{exc}"
+            )
+
+    # -------------------------------------------------
+    # ML AGENT - RESIDUAL DIAGNOSIS
+    # -------------------------------------------------
+
     def diagnose_residuals(
         self,
         y_actual,
@@ -375,10 +503,14 @@ class MLAgent:
 
         # Convert inputs to NumPy arrays
         try:
-            actual = np.asarray(y_actual, dtype=float).ravel()
+            actual = np.asarray(
+                y_actual, dtype=float
+            ).ravel()
+
             predicted = np.asarray(
                 y_prediction, dtype=float
             ).ravel()
+
         except (TypeError, ValueError):
             return (
                 "⚠️ **Residual Diagnosis Unavailable:** "
@@ -393,7 +525,9 @@ class MLAgent:
             )
 
         if actual.size == 0:
-            return "⚠️ No prediction data available for residual diagnosis."
+            return (
+                "⚠️ No prediction data available for residual diagnosis."
+            )
 
         # Remove NaN and infinite values
         valid_mask = (
@@ -423,6 +557,7 @@ class MLAgent:
 
         # R-squared
         ss_res = float(np.sum(residuals ** 2))
+
         ss_tot = float(
             np.sum((actual - np.mean(actual)) ** 2)
         )
@@ -478,11 +613,13 @@ class MLAgent:
                 "⚠️ **Underprediction Bias:** The model tends to predict "
                 "values lower than the actual observations."
             )
+
         elif mean_residual < -bias_tolerance:
             insights.append(
                 "⚠️ **Overprediction Bias:** The model tends to predict "
                 "values higher than the actual observations."
             )
+
         else:
             insights.append(
                 "✅ **Low Systematic Bias:** Mean residual is close to zero."
@@ -493,11 +630,13 @@ class MLAgent:
             insights.append(
                 "✅ **Zero Residual Variation:** All residuals are identical."
             )
+
         elif rmse > 2 * mae:
             insights.append(
                 "⚠️ **Large Error Variability:** Some observations have "
                 "substantially larger errors than the typical prediction error."
             )
+
         else:
             insights.append(
                 "✅ **Residual Spread:** Error magnitudes are reasonably "
@@ -515,6 +654,7 @@ class MLAgent:
                 "⚠️ Investigate extreme residuals for geological "
                 "heterogeneity, anomalous log readings, or data-quality issues."
             )
+
         else:
             insights.append(
                 "✅ No unusually high proportion of extreme residuals detected."
@@ -540,6 +680,7 @@ class MLAgent:
                         "predicted values. Investigate possible systematic "
                         "model errors."
                     )
+
                 else:
                     insights.append(
                         "✅ No strong linear relationship between residuals "
@@ -559,4 +700,3 @@ class MLAgent:
         ])
 
         return "\n\n".join(insights)
-```
